@@ -123,6 +123,7 @@ func newGenerateCmd() *cobra.Command {
 	var specURL string
 	var planFile string
 	var trafficAnalysisPath string
+	var validationMode string
 	var authPreference string
 	var mcpOrchestration string
 	var mcpTransport []string
@@ -146,6 +147,10 @@ func newGenerateCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if dryRun && docsURL != "" {
 				return fmt.Errorf("--dry-run cannot be used with --docs (doc scraping has unavoidable side effects)")
+			}
+			valMode, err := parseValidationMode(validationMode)
+			if err != nil {
+				return &ExitError{Code: ExitInputError, Err: err}
 			}
 			if docsURL != "" {
 				apiName := cliName
@@ -195,7 +200,7 @@ func newGenerateCmd() *cobra.Command {
 					return err
 				}
 
-				generateResult, err := runGenerateProject(parsed, absOut, generateProjectOptions{validate: validate, polish: polish, researchDir: researchDir, trafficAnalysisPath: trafficAnalysisPath})
+				generateResult, err := runGenerateProject(parsed, absOut, generateProjectOptions{validate: validate, validationMode: valMode, polish: polish, researchDir: researchDir, trafficAnalysisPath: trafficAnalysisPath})
 				if err != nil {
 					return err
 				}
@@ -231,13 +236,17 @@ func newGenerateCmd() *cobra.Command {
 				fmt.Fprintf(os.Stderr, "Generated %s at %s (from docs)\n", parsed.Name, absOut)
 				autoBundleForHost(absOut, os.Stderr)
 				if asJSON {
-					if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
+					out := map[string]any{
 						"name":       parsed.Name,
 						"output_dir": absOut,
 						"spec_files": specFiles,
 						"validated":  validate,
 						"polished":   generateResult.Polished,
-					}); err != nil {
+					}
+					if generateResult.Validation != nil {
+						out["validation"] = generateResult.Validation
+					}
+					if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 						return fmt.Errorf("encoding JSON: %w", err)
 					}
 				}
@@ -389,7 +398,7 @@ func newGenerateCmd() *cobra.Command {
 				return printDryRun(apiSpec, absOut, specFiles)
 			}
 
-			generateResult, err := runGenerateProject(apiSpec, absOut, generateProjectOptions{validate: validate, polish: polish, researchDir: researchDir, trafficAnalysisPath: trafficAnalysisPath, specFiles: specFiles, specURL: specURL, rejectUnshippablePageContextTraffic: true})
+			generateResult, err := runGenerateProject(apiSpec, absOut, generateProjectOptions{validate: validate, validationMode: valMode, polish: polish, researchDir: researchDir, trafficAnalysisPath: trafficAnalysisPath, specFiles: specFiles, specURL: specURL, rejectUnshippablePageContextTraffic: true})
 			if err != nil {
 				return err
 			}
@@ -461,13 +470,17 @@ func newGenerateCmd() *cobra.Command {
 			fmt.Fprintf(os.Stderr, "Generated %s at %s\n", apiSpec.Name, absOut)
 			autoBundleForHost(absOut, os.Stderr)
 			if asJSON {
-				if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
+				out := map[string]any{
 					"name":       apiSpec.Name,
 					"output_dir": absOut,
 					"spec_files": specFiles,
 					"validated":  validate,
 					"polished":   generateResult.Polished,
-				}); err != nil {
+				}
+				if generateResult.Validation != nil {
+					out["validation"] = generateResult.Validation
+				}
+				if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 					return fmt.Errorf("encoding JSON: %w", err)
 				}
 			}
@@ -480,6 +493,7 @@ func newGenerateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&owner, "owner", "", "Override owner attribution in generated copyright headers (highest priority; otherwise resolved from existing .printing-press.json, copyright header, or git config)")
 	cmd.Flags().StringVar(&outputDir, "output", "", "Output directory (default: ~/printing-press/library/<name>)")
 	cmd.Flags().BoolVar(&validate, "validate", true, "Run quality gates on the generated project")
+	cmd.Flags().StringVar(&validationMode, "validation-mode", "", "How to run the generated CLI's runtime checks: binary (default; build+exec a host binary), go-run, docker (validate inside a Linux container, bypassing Windows AV/WDAC), or skip-exec (host build gates only, skip exec)")
 	cmd.Flags().BoolVar(&refresh, "refresh", false, "Refresh cached remote spec before generating")
 	cmd.Flags().BoolVar(&force, "force", false, "Recreate the base output directory while preserving hand-edits to generated files via AST-based merge")
 	cmd.Flags().Bool("allow-novel-wipe", false, "Deprecated compatibility no-op; --force now preserves hand-authored files via regen-merge")
@@ -535,6 +549,7 @@ func runGeneratePolishPass(enabled bool, apiName, outputDir string) bool {
 
 type generateProjectOptions struct {
 	validate                            bool
+	validationMode                      generator.ValidationMode
 	polish                              bool
 	researchDir                         string
 	trafficAnalysisPath                 string
@@ -548,6 +563,24 @@ type generateProjectResult struct {
 	CatalogDescription string
 	DisplayName        string
 	Polished           bool
+	Validation         *generator.ValidationReport
+}
+
+// parseValidationMode resolves the --validation-mode flag to a generator mode.
+// Empty defaults to binary.
+func parseValidationMode(s string) (generator.ValidationMode, error) {
+	switch s {
+	case "", string(generator.ModeBinary):
+		return generator.ModeBinary, nil
+	case string(generator.ModeGoRun):
+		return generator.ModeGoRun, nil
+	case string(generator.ModeDocker):
+		return generator.ModeDocker, nil
+	case string(generator.ModeSkipExec):
+		return generator.ModeSkipExec, nil
+	default:
+		return "", fmt.Errorf("invalid --validation-mode %q (want binary, go-run, docker, or skip-exec)", s)
+	}
 }
 
 func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProjectOptions) (generateProjectResult, error) {
@@ -558,6 +591,7 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 		applyResearchAuthMetadata(apiSpec, opts.researchDir)
 	}
 	gen := generator.New(apiSpec, absOut)
+	gen.ValidationMode = opts.validationMode
 	if catalogEntry != nil {
 		gen.CatalogEntryDescription = catalogEntry.Description
 	}
@@ -594,16 +628,20 @@ func runGenerateProject(apiSpec *spec.APISpec, absOut string, opts generateProje
 	if err := pipeline.WriteToolsManifest(absOut, apiSpec); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not write tools manifest: %v\n", err)
 	}
+	var validationReport *generator.ValidationReport
 	if opts.validate {
-		if err := gen.Validate(); err != nil {
+		report, err := gen.Validate()
+		if err != nil {
 			return generateProjectResult{}, &ExitError{Code: ExitGenerationError, Err: fmt.Errorf("validating generated project: %w", err)}
 		}
+		validationReport = &report
 	}
 	return generateProjectResult{
 		NovelFeatures:      novelFeatures,
 		CatalogDescription: gen.CatalogDescription(),
 		DisplayName:        gen.CatalogDisplayName(),
 		Polished:           runGeneratePolishPass(opts.polish, apiSpec.Name, absOut),
+		Validation:         validationReport,
 	}, nil
 }
 
